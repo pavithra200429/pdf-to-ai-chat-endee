@@ -1,139 +1,226 @@
-<p align="center">
-  <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
-      <img height="100" alt="Endee" src="docs/assets/logo-dark.svg">
-  </picture>
-</p>
+# PDF-to-Chat with Endee (Vector Database)
 
-<p align="center">
-    <b>High-performance open-source vector database for AI search, RAG, semantic search, and hybrid retrieval.</b>
-</p>
+Upload PDFs, index them into **Endee** (https://github.com/endee-io/endee), and chat with them using **semantic search + RAG**.
 
-<p align="center">
-    <a href="./docs/getting-started.md"><img src="https://img.shields.io/badge/Quick_Start-Local_Setup-success?style=flat-square" alt="Quick Start"></a>
-    <a href="https://docs.endee.io/quick-start"><img src="https://img.shields.io/badge/Docs-Quick_Start-success?style=flat-square" alt="Docs"></a>
-    <a href="https://github.com/endee-io/endee/blob/master/LICENSE"><img src="https://img.shields.io/github/license/endee-io/endee?style=flat-square" alt="License"></a>
-    <a href="https://discord.gg/5HFGqDZQE3"><img src="https://img.shields.io/badge/Discord-Join_Chat-5865F2?logo=discord&style=flat-square" alt="Discord"></a>
-    <a href="https://endee.io/"><img src="https://img.shields.io/badge/Website-Endee-111111?style=flat-square" alt="Website"></a>
-    <!-- <a href="https://endee.io/benchmarks"><img src="https://img.shields.io/badge/Benchmarks-Coming_Soon-1F8B4C?style=flat-square" alt="Benchmarks"></a> -->
-    <!-- <a href="https://endee.io/cloud"><img src="https://img.shields.io/badge/Cloud-Coming_Soon-2496ED?style=flat-square" alt="Cloud"></a> -->
-</p>
+This repository includes:
 
-<p align="center">
-<strong><a href="./docs/getting-started.md">Quick Start</a> • <a href="#why-endee">Why Endee</a> • <a href="#use-cases">Use Cases</a> • <a href="#features">Features</a> • <a href="#api-and-clients">API and Clients</a> • <a href="#docs-and-links">Docs</a> • <a href="#community-and-contact">Contact</a></strong>
-</p>
+- A **Next.js** app (UI + auth + orchestration)
+- A **Python FastAPI** backend (PDF parsing, chunking, embeddings, Endee REST client)
+- The **Endee server** source (C++), plus Docker/infra to run it locally
 
-# Endee: Open-Source Vector Database for AI Search
+---
 
-**Endee** is a high-performance open-source vector database built for AI search and retrieval workloads. It is designed for teams building **RAG pipelines**, **semantic search**, **hybrid search**, recommendation systems, and filtered vector retrieval APIs that need production-oriented performance and control.
+## Project overview and purpose
 
-Endee combines vector search with filtering, sparse retrieval support, backup workflows, and deployment flexibility across local builds and Docker-based environments. The project is implemented in C++ and optimized for modern CPU targets, including AVX2, AVX512, NEON, and SVE2.
+This project demonstrates a complete AI document workflow:
 
-If you want the fastest path to evaluate Endee locally, start with the [Getting Started guide](./docs/getting-started.md) or the hosted docs at [docs.endee.io](https://docs.endee.io/quick-start).
+- **Document ingestion** (PDF upload)
+- **Chunking + embeddings** (SentenceTransformers)
+- **Vector indexing + filtering** (Endee)
+- **Retrieval Augmented Generation** (LangChain + LLM)
 
-## Why Endee
+Practical use-cases:
 
-- Built as a dedicated vector database for AI applications, search systems, and retrieval-heavy workloads.
-- Supports dense vector retrieval plus sparse search capabilities for hybrid search use cases.
-- Includes payload filtering for metadata-aware retrieval and application-specific query logic.
-- Ships with operational features already documented in this repo, including backup flows and runtime observability.
-- Offers flexible deployment paths: local scripts, manual builds, Docker images, and prebuilt registry images.
+- Document chat / “ask my PDF”
+- Semantic search over personal/company docs
+- RAG-powered knowledge bases
 
-## Getting Started
+---
 
-The full installation, build, Docker, runtime, and authentication instructions are in [docs/getting-started.md](./docs/getting-started.md).
+## System design, architecture, and data flow
 
-Fastest local path:
+### Services (local)
 
-```bash
-chmod +x ./install.sh ./run.sh
-./install.sh --release --avx2
-./run.sh
+- **Endee server**: `http://localhost:8080`
+- **Python backend**: `http://127.0.0.1:8000`
+- **Next.js app**: `http://localhost:3000`
+
+### Storage
+
+- **Vercel Blob**: stores the raw PDF bytes
+- **Firestore**:
+  - File metadata: `users/<clerkUserId>/files/<docId>`
+  - Chat messages: `users/<clerkUserId>/files/<docId>/chat/*`
+- **Endee**: stores the chunk embeddings
+
+### Upload → index → chat (high-level)
+
+1. **Upload**
+   - The UI uploads a PDF to Vercel Blob (via `app/api/upload/route.ts`).
+
+2. **Save metadata**
+   - The UI stores file metadata in Firestore (name/size/type/downloadUrl/blob ref).
+
+3. **Index into Endee**
+   - The Next.js server action `actions/generateEmbeddings.ts` calls:
+     - `helpers/generateEmbeddingsInPVS.ts`
+     - which calls the Python backend `POST /index_from_url`.
+   - The Python backend downloads the PDF from `download_url`, extracts text, chunks it, embeds it, and inserts vectors into Endee.
+
+4. **Ask a question (RAG)**
+   - The UI calls `actions/askQuestion.ts`.
+   - Messages are stored in Firestore.
+   - `helpers/generateLangchainResponse.ts` creates a LangChain retrieval chain:
+     - It retrieves top-k chunks by calling Python `POST /search`.
+     - It then calls the LLM to generate an answer using the retrieved chunk text as context.
+
+5. **Delete**
+   - `DELETE /api/files/[id]` deletes:
+     - The PDF blob
+     - The vectors in Endee (Python `POST /delete_pdf`)
+     - Firestore chat + file metadata
+
+---
+
+## How Endee is used as the vector database
+
+Endee is accessed **only via REST** from the Python backend (the Next.js app never calls Endee directly).
+
+### Indexing
+
+- **Create index (idempotent)**:
+  - `POST /api/v1/index/create`
+
+- **Insert vectors**:
+  - `POST /api/v1/index/<index>/vector/insert`
+
+Each PDF chunk becomes a vector record:
+
+- `id`: `<docId>-<chunkNumber>`
+- `vector`: embedding array (`ENDEE_VECTOR_DIM`)
+- `meta`: chunk text (stored so it can be retrieved)
+- `filter`: a JSON string used for filtering, e.g. `{ "pdf_id": "<docId>" }`
+
+### Search (MessagePack)
+
+- **Search endpoint**:
+  - `POST /api/v1/index/<index>/search`
+
+- **MessagePack**:
+  - Endee returns `Content-Type: application/msgpack`.
+  - The Python backend decodes this using `msgpack` and returns clean JSON to the Next.js app.
+
+- **Filters**:
+  - The Python backend can pass a filter array such as:
+
+    ```json
+    [{ "pdf_id": { "$eq": "<docId>" } }]
+    ```
+
+  - This restricts retrieval to a single uploaded PDF.
+
+### Deletion by filter
+
+- **Delete endpoint**:
+  - `DELETE /api/v1/index/<index>/vectors/delete`
+
+The Python backend deletes all vectors for a PDF by passing the same filter array.
+
+---
+
+## Setup and installation (Windows)
+
+### 1) Start Endee (Vector DB)
+
+From repo root:
+
+```powershell
+docker compose up -d
 ```
 
-The server listens on port `8080`. For detailed setup paths, supported operating systems, CPU optimization flags, Docker usage, and authentication examples, use:
+Health check:
 
-- [Getting Started](./docs/getting-started.md)
-- [Hosted Quick Start Docs](https://docs.endee.io/quick-start)
+```powershell
+curl http://localhost:8080/api/v1/health
+```
 
-## Use Cases
+### 2) Start the Python backend
 
-### RAG and AI Retrieval
+```powershell
+cd python_backend
 
-Use Endee as the retrieval layer for question answering, chat assistants, copilots, and other RAG applications that need fast vector search with metadata-aware filtering.
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 
-### Agentic AI and AI Agent Memory
+$env:ENDEE_BASE_URL = "http://localhost:8080"
+$env:ENDEE_INDEX_NAME = "pdf-chat-index"
+$env:ENDEE_SPACE_TYPE = "cosine"
+$env:ENDEE_VECTOR_DIM = "768"
+$env:EMBEDDING_MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
 
-Use Endee as the long-term memory and context retrieval layer for AI agents built with frameworks like LangChain, CrewAI, AutoGen, and LlamaIndex. Store and retrieve past observations, tool outputs, conversation history, and domain knowledge mid-execution with low-latency filtered vector search, so your autonomous agents get the right context without stalling their reasoning loop.
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
 
-### Semantic Search
+Swagger docs:
 
-Build semantic search experiences for documents, products, support content, and knowledge bases using vector similarity search instead of exact keyword-only matching.
+- `http://127.0.0.1:8000/docs`
 
-### Hybrid Search
+### 3) Start the Next.js app
 
-Combine dense retrieval, sparse vectors, and filtering to improve relevance for search workflows where both semantic understanding and term-level precision matter.
+From repo root:
 
-### Recommendations and Matching
+```powershell
+npm install
 
-Support recommendation, similarity matching, and nearest-neighbor retrieval workflows across text, embeddings, and other high-dimensional representations.
+$env:PYTHON_BACKEND_URL = "http://127.0.0.1:8000"
 
-## Features
+npm run dev
+```
 
-- **Vector search** for AI retrieval and semantic similarity workloads.
-- **Hybrid retrieval support** with sparse vector capabilities documented in [docs/sparse.md](./docs/sparse.md).
-- **Payload filtering** for structured retrieval logic documented in [docs/filter.md](./docs/filter.md).
-- **Backup APIs and flows** documented in [docs/backup-system.md](./docs/backup-system.md).
-- **Operational logging and instrumentation** documented in [docs/logs.md](./docs/logs.md) and [docs/mdbx-instrumentation.md](./docs/mdbx-instrumentation.md).
-- **CPU-targeted builds** for AVX2, AVX512, NEON, and SVE2 deployments.
-- **Docker deployment options** for local and server environments.
+Open:
 
-## API and Clients
+- `http://localhost:3000`
 
-Endee exposes an HTTP API for managing indexes and serving retrieval workloads. The current repo documentation and examples focus on running the server directly and calling its API endpoints.
+---
 
-Current developer entry points:
+## Required environment variables (summary)
 
-- [Getting Started](./docs/getting-started.md) for local build and run flows
-- [Hosted Docs](https://docs.endee.io/quick-start) for product documentation
-- [Release Notes 1.0.0](https://github.com/endee-io/endee/releases/tag/1.0.0) for recent platform changes
+The app relies on these providers:
 
-## Docs and Links
+- Clerk (auth)
+- Firebase / Firestore (metadata + chat)
+- Vercel Blob (PDF storage)
+- Groq (LLM via LangChain)
 
-- [Getting Started](./docs/getting-started.md)
-- [Hosted Documentation](https://docs.endee.io/quick-start)
-- [Release Notes](https://github.com/endee-io/endee/releases/tag/1.0.0)
-- [Sparse Search](./docs/sparse.md)
-- [Filtering](./docs/filter.md)
-- [Backups](./docs/backup-system.md)
+Configure these in your environment (or a local `.env` file you do not commit).
 
-## Community and Contact
+---
 
-- Join the community on [Discord](https://discord.gg/5HFGqDZQE3)
-- Visit the website at [endee.io](https://endee.io/)
-- For trademark or branding permissions, contact [enterprise@endee.io](mailto:enterprise@endee.io)
+## Usage examples
 
-## Contributing
+### UI flow
 
-We welcome contributions from the community to help make vector search faster and more accessible for everyone.
+1. Sign in
+2. Upload a PDF
+3. Wait for indexing to complete
+4. Ask questions in the chat panel
 
-- Submit pull requests for fixes, features, and improvements
-- Report bugs or performance issues through GitHub issues
-- Propose enhancements for search quality, performance, and deployment workflows
+### Python API (optional)
 
-## License
+Upload:
 
-Endee is open source software licensed under the **Apache License 2.0**. See the [LICENSE](./LICENSE) file for full terms.
+```powershell
+curl -X POST "http://127.0.0.1:8000/upload_pdf" -F "file=@C:\\path\\to\\your.pdf"
+```
 
-## Trademark and Branding
+Search:
 
-“Endee” and the Endee logo are trademarks of Endee Labs.
+```powershell
+curl -X POST "http://127.0.0.1:8000/search" -H "Content-Type: application/json" -d '{"query":"What is this PDF about?","top_k":5}'
+```
 
-The Apache License 2.0 does not grant permission to use the Endee name, logos, or branding in a way that suggests endorsement or affiliation.
+---
 
-If you offer a hosted or managed service based on this software, you must use your own branding and avoid implying it is an official Endee service.
+## AI/ML workflow details
 
-## Third-Party Software
+1. **Chunk**: split extracted PDF text into overlapping chunks.
+2. **Embed**: create embeddings for each chunk.
+3. **Index**: insert chunk vectors into Endee with a `pdf_id` filter.
+4. **Retrieve**: embed the user query and vector-search Endee (optionally filtered by `pdf_id`).
+5. **Generate**: pass retrieved chunks as context to the LLM to produce a grounded answer.
 
-This project includes or depends on third-party software components licensed under their respective open-source licenses. Use of those components is governed by their own license terms.
+Extensions:
+
+- Recommendations: search across documents (no `pdf_id` filter) and rank similar docs.
+- Agentic workflows: add tool calls that retrieve from Endee as part of multi-step reasoning.
